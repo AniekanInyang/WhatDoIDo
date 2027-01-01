@@ -44,8 +44,11 @@ from app.llm.decision_assistant import (
     DecisionLLMGenerationError,
     DecisionLLMRateLimitError,
     classify_revision_feedback,
+    finish_llm_turn_trace,
     generate_revised_recommendation,
     normalize_title_with_ai,
+    start_llm_turn_trace,
+    summarize_llm_turn_trace,
     _short_option_label,
 )
 
@@ -143,6 +146,7 @@ class DecisionStore:
                 "POST",
                 "decisions",
                 json={
+                    **({"id": str(values.id)} if values.id else {}),
                     "user_id": str(self.user.id),
                     "title": title,
                     "prompt": values.prompt,
@@ -258,12 +262,14 @@ class DecisionStore:
         *,
         trusted_backend: bool,
         structured_data: dict[str, Any] | None = None,
+        message_id: UUID | None = None,
     ) -> DecisionMessage:
         rows = await self._request(
             client,
             "POST",
             "decision_messages",
             json={
+                **({"id": str(message_id)} if message_id else {}),
                 "decision_id": str(decision_id),
                 "role": role,
                 "content": content,
@@ -278,6 +284,18 @@ class DecisionStore:
         self, decision_id: UUID, values: DecisionMessageCreate
     ) -> ConversationTurn:
         decision = await self.get(decision_id)
+        if values.id:
+            for index, message in enumerate(decision.messages):
+                if message.id != values.id:
+                    continue
+                if message.role != "user" or message.content != values.content:
+                    raise HTTPException(status_code=409, detail="Message ID already used for different content")
+                for reply in decision.messages[index + 1:]:
+                    if reply.role == "user":
+                        break
+                    if reply.role == "assistant":
+                        return ConversationTurn(user_message=message, assistant_message=reply)
+                raise HTTPException(status_code=409, detail="Message already accepted; reconcile decision state before retrying")
         if decision.status == "completed":
             raise HTTPException(
                 status_code=409,
@@ -285,9 +303,10 @@ class DecisionStore:
             )
         async with httpx.AsyncClient(timeout=10.0) as client:
             user_message = await self._insert_message(
-                client, decision_id, "user", values.content, trusted_backend=False
+                client, decision_id, "user", values.content, trusted_backend=False, message_id=values.id
             )
             if decision.recommendation:
+                trace_token = start_llm_turn_trace()
                 assistant_message = await self._handle_recommendation_revision(
                     client,
                     decision_id,
@@ -295,6 +314,14 @@ class DecisionStore:
                     decision.decision_brief,
                     [option.model_dump(mode="json") for option in decision.options],
                     decision.recommendation,
+                )
+                trace = finish_llm_turn_trace(trace_token)
+                llm_turn_summary = summarize_llm_turn_trace(trace)
+                await self._attach_llm_metrics_to_message(
+                    client,
+                    decision_id,
+                    assistant_message,
+                    llm_turn_summary,
                 )
             else:
                 assistant_message = await self._run_conversation_turn(
@@ -308,6 +335,30 @@ class DecisionStore:
             user_message=user_message,
             assistant_message=assistant_message,
         )
+
+    async def _attach_llm_metrics_to_message(
+        self,
+        client: httpx.AsyncClient,
+        decision_id: UUID,
+        message: DecisionMessage,
+        llm_turn_summary: dict[str, Any],
+    ) -> DecisionMessage:
+        if message.role != "assistant":
+            return message
+        merged = dict(message.structured_data or {})
+        merged["llm_metrics"] = llm_turn_summary
+        rows = await self._request(
+            client,
+            "PATCH",
+            "decision_messages",
+            params={"id": f"eq.{message.id}", "decision_id": f"eq.{decision_id}"},
+            json={"structured_data": merged},
+            prefer_representation=True,
+            trusted_backend=True,
+        )
+        if not rows:
+            return message
+        return DecisionMessage.model_validate(rows[0])
 
     async def _load_policy_profile(self, client: httpx.AsyncClient) -> ClarificationProfile:
         rows = await self._request(
@@ -653,6 +704,7 @@ class DecisionStore:
         update_title_from_goal: bool = False,
     ) -> DecisionMessage:
         profile = await self._load_policy_profile(client)
+        trace_token = start_llm_turn_trace()
         payload = {
                 "decision_id": str(decision_id),
                 "user_id": str(self.user.id),
@@ -671,49 +723,130 @@ class DecisionStore:
                 client, decision_id, "workflow_rate_limited", int(brief.get("revision", 0)),
                 {"message_id": str(user_message.id), "retryable": True},
             )
+            trace = finish_llm_turn_trace(trace_token)
+            await self._record_state_event(
+                client,
+                decision_id,
+                "llm_turn_metrics",
+                int(brief.get("revision", 0)),
+                {
+                    "message_id": str(user_message.id),
+                    "summary": summarize_llm_turn_trace(trace),
+                    "stages": trace,
+                },
+            )
             return await self._insert_message(
                 client, decision_id, "assistant",
                 "The AI service has reached its usage limit. Your progress is saved; please try Retry workflow later.",
                 trusted_backend=True,
-                structured_data={"workflow_error": "rate_limited", "retry_available": True},
+                structured_data={
+                    "workflow_error": "rate_limited",
+                    "retry_available": True,
+                    "llm_metrics": summarize_llm_turn_trace(trace),
+                    "stages": trace,
+                },
             )
         except DecisionLLMBudgetError:
             await self._record_state_event(
                 client, decision_id, "workflow_budget_exhausted", int(brief.get("revision", 0)),
                 {"message_id": str(user_message.id), "retryable": False},
             )
+            trace = finish_llm_turn_trace(trace_token)
+            await self._record_state_event(
+                client,
+                decision_id,
+                "llm_turn_metrics",
+                int(brief.get("revision", 0)),
+                {
+                    "message_id": str(user_message.id),
+                    "summary": summarize_llm_turn_trace(trace),
+                    "stages": trace,
+                },
+            )
             return await self._insert_message(
                 client, decision_id, "assistant",
                 "This decision has reached its AI usage budget. Your progress is saved, but no additional model calls will be made.",
                 trusted_backend=True,
-                structured_data={"workflow_error": "budget_exhausted", "retry_available": False},
+                structured_data={
+                    "workflow_error": "budget_exhausted",
+                    "retry_available": False,
+                    "llm_metrics": summarize_llm_turn_trace(trace),
+                    "stages": trace,
+                },
             )
         except DecisionLLMGenerationError:
             await self._record_state_event(
                 client, decision_id, "question_generation_unavailable", int(brief.get("revision", 0)),
                 {"message_id": str(user_message.id), "retryable": True},
             )
+            trace = finish_llm_turn_trace(trace_token)
+            await self._record_state_event(
+                client,
+                decision_id,
+                "llm_turn_metrics",
+                int(brief.get("revision", 0)),
+                {
+                    "message_id": str(user_message.id),
+                    "summary": summarize_llm_turn_trace(trace),
+                    "stages": trace,
+                },
+            )
             return await self._insert_message(
                 client, decision_id, "assistant",
                 "I couldn’t generate the next question right now. Your progress is saved; please try Retry workflow later.",
                 trusted_backend=True,
-                structured_data={"workflow_error": "question_unavailable", "retry_available": True},
+                structured_data={
+                    "workflow_error": "question_unavailable",
+                    "retry_available": True,
+                    "llm_metrics": summarize_llm_turn_trace(trace),
+                    "stages": trace,
+                },
             )
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "Decision workflow failed for decision %s at the initial conversation turn",
                 decision_id,
             )
             await self._record_state_event(
                 client, decision_id, "workflow_failed", int(brief.get("revision", 0)),
-                {"message_id": str(user_message.id), "retryable": True},
+                {"message_id": str(user_message.id), "retryable": True, "error_type": type(exc).__name__},
+            )
+            trace = finish_llm_turn_trace(trace_token)
+            await self._record_state_event(
+                client,
+                decision_id,
+                "llm_turn_metrics",
+                int(brief.get("revision", 0)),
+                {
+                    "message_id": str(user_message.id),
+                    "summary": summarize_llm_turn_trace(trace),
+                    "stages": trace,
+                },
             )
             return await self._insert_message(
                 client, decision_id, "assistant",
                 "The workflow was interrupted after retrying. Your progress is saved at the failed stage; use Retry workflow to continue.",
                 trusted_backend=True,
-                structured_data={"workflow_error": "retryable", "retry_available": True},
+                structured_data={
+                    "workflow_error": "retryable",
+                    "retry_available": True,
+                    "llm_metrics": summarize_llm_turn_trace(trace),
+                    "stages": trace,
+                },
             )
+        trace = finish_llm_turn_trace(trace_token)
+        llm_turn_summary = summarize_llm_turn_trace(trace)
+        await self._record_state_event(
+            client,
+            decision_id,
+            "llm_turn_metrics",
+            int(result.get("brief", {}).get("revision", brief.get("revision", 0))),
+            {
+                "message_id": str(user_message.id),
+                "summary": llm_turn_summary,
+                "stages": trace,
+            },
+        )
         previous_action = brief.get("next_action") or {}
         resolved = self._target_was_resolved(previous_action, brief, result, options)
         profile = await self._learn_from_previous_question(
@@ -728,6 +861,7 @@ class DecisionStore:
                 options,
                 profile,
                 result,
+                llm_turn_summary=llm_turn_summary,
                 update_title_from_goal=update_title_from_goal,
                 remove_resolved_errors=True,
             )
@@ -847,28 +981,61 @@ class DecisionStore:
                 "recommendation": {},
                 "recommendation_error": "",
             }
+            trace_token = start_llm_turn_trace()
+
+            async def record_retry_failure(exc: Exception) -> None:
+                trace = finish_llm_turn_trace(trace_token)
+                try:
+                    await self._record_state_event(
+                        client, decision_id, "llm_turn_metrics",
+                        int(decision.decision_brief.get("revision", 0)),
+                        {"message_id": str(user_message.id), "retry": True,
+                         "error_type": type(exc).__name__, "stages": trace,
+                         "summary": summarize_llm_turn_trace(trace)},
+                    )
+                except Exception:
+                    logger.exception("Could not persist failed retry telemetry for %s", decision_id)
+
             try:
                 # A retry starts from persisted application state instead of replaying
                 # a stale failed task from a checkpoint created by older code.
                 result = await self._invoke_graph(decision_id, payload, fresh=True)
             except DecisionLLMRateLimitError as exc:
+                await record_retry_failure(exc)
                 raise HTTPException(
                     status_code=429,
                     detail="The AI service usage limit is still active. Please retry later.",
                 ) from exc
             except DecisionLLMBudgetError as exc:
+                await record_retry_failure(exc)
                 raise HTTPException(
                     status_code=409,
                     detail="This decision has reached its AI usage budget.",
                 ) from exc
             except DecisionLLMGenerationError as exc:
+                await record_retry_failure(exc)
                 raise HTTPException(
                     status_code=503,
                     detail="Question generation is temporarily unavailable. Please retry later.",
                 ) from exc
             except Exception as exc:
+                await record_retry_failure(exc)
                 logger.exception("Fresh workflow retry failed for decision %s", decision_id)
                 raise HTTPException(status_code=503, detail="The workflow could not be retried") from exc
+            trace = finish_llm_turn_trace(trace_token)
+            llm_turn_summary = summarize_llm_turn_trace(trace)
+            await self._record_state_event(
+                client,
+                decision_id,
+                "llm_turn_metrics",
+                int(result.get("brief", {}).get("revision", decision.decision_brief.get("revision", 0))),
+                {
+                    "message_id": str(user_message.id),
+                    "summary": llm_turn_summary,
+                    "stages": trace,
+                    "retry": True,
+                },
+            )
             return await self._persist_graph_result(
                 client,
                 decision_id,
@@ -876,6 +1043,7 @@ class DecisionStore:
                 [option.model_dump(mode="json") for option in decision.options],
                 profile,
                 result,
+                llm_turn_summary=llm_turn_summary,
                 update_title_from_goal=True,
                 remove_resolved_errors=True,
             )
@@ -889,6 +1057,7 @@ class DecisionStore:
         profile: ClarificationProfile,
         result: dict[str, Any],
         *,
+        llm_turn_summary: dict[str, Any] | None = None,
         update_title_from_goal: bool = False,
         remove_resolved_errors: bool = False,
     ) -> DecisionMessage:
@@ -1065,6 +1234,8 @@ class DecisionStore:
                 "duplicate_options": result.get("duplicate_options", []),
                 "state_revision": updated_brief["revision"],
                 "workflow_error": result.get("recommendation_error"),
+                "in_reply_to": str(user_message.id),
+                "llm_metrics": llm_turn_summary or {},
             },
         )
 
@@ -1106,6 +1277,16 @@ class DecisionStore:
                 trusted_backend=True,
             )
 
+    async def get_events(self, decision_id: UUID) -> list[dict[str, Any]]:
+        await self.get(decision_id)  # Enforce ownership before trusted telemetry access.
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            return await self._request(
+                client, "GET", "decision_state_events",
+                params={"decision_id": f"eq.{decision_id}", "user_id": f"eq.{self.user.id}",
+                        "select": "*", "order": "created_at.asc"},
+                trusted_backend=True,
+            )
+
     async def _record_state_event(
         self,
         client: httpx.AsyncClient,
@@ -1122,12 +1303,26 @@ class DecisionStore:
                 "decision_id": f"eq.{decision_id}",
                 "revision": f"eq.{revision}",
                 "event_type": f"eq.{event_type}",
-                "select": "id",
+                "select": "id,payload",
                 "limit": "1",
             },
             trusted_backend=True,
         )
         if existing:
+            # Failure and retry attempts can share a revision. Keep every trace
+            # instead of silently dropping subsequent messages at that revision.
+            if event_type in {"llm_turn_metrics", "workflow_failed", "workflow_rate_limited",
+                              "workflow_budget_exhausted", "question_generation_unavailable"}:
+                previous = dict(existing[0].get("payload") or {})
+                attempts = previous.pop("attempts", [])
+                if not attempts:
+                    attempts = [previous]
+                await self._request(
+                    client, "PATCH", "decision_state_events",
+                    params={"id": f"eq.{existing[0]['id']}"},
+                    json={"payload": {**payload, "attempts": [*attempts, payload]}},
+                    trusted_backend=True,
+                )
             return
         await self._request(
             client,
